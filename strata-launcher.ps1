@@ -1457,6 +1457,22 @@ function Start-VsCode($Row) {
     Set-Status ("Opened VS Code in $folder with Continuous $have; {0} points at $($Row.Model) ({1:n0} tokens)." -f $cfg, $raw)
 }
 
+function Offer-ContinuousCliUpdate {
+    # An old Continuous CLI can quit a few seconds after it starts (2.4.4 did, before 2.38), so when the newest release is
+    # newer than the installed CLI, offer the update before opening it. -> $true when an update was started (nothing opens
+    # now: the setup console installs it, and Open Continuous CLI works again after), $false to go on and open the CLI.
+    $cli = Get-ContinuousCli
+    $have = if ($cli) { Get-ContinuousCliVersion $cli }
+    $rel = Get-ContinuousRelease
+    if (-not ($have -and $rel.Version -and (Compare-Version $have $rel.Version) -lt 0)) { return $false }
+    $q = "The Continuous CLI $have is installed and $($rel.Version) is out. Older versions can close right after they start.`n`nUpdate it now? (No opens $have anyway.)"
+    switch ([System.Windows.MessageBox]::Show($q, 'Strata', 'YesNoCancel')) {
+        'Yes' { return (Install-ContinuousCli -Update) }
+        'Cancel' { return $true }
+        default { return $false }
+    }
+}
+
 function Open-VsCode([switch]$Cli) {
     # Open VS Code, or with -Cli Open Continuous CLI: start the server if needed, then open it once the model has loaded.
     $row = Get-Selected
@@ -1464,6 +1480,7 @@ function Open-VsCode([switch]$Cli) {
     $folder = Clean-Path $ui.FolderBox.Text
     if (-not (Test-Path -LiteralPath $folder -PathType Container)) { [System.Windows.MessageBox]::Show('Choose a project folder.', 'Strata') | Out-Null; return }
     if ($Cli -and -not (Get-ContinuousCli)) { Set-Status 'The Continuous CLI is not installed: the Setup tab''s Continuous CLI step installs it.'; return }
+    if ($Cli -and (Offer-ContinuousCliUpdate)) { return }
     if (Test-RowReady $row) { if ($Cli) { Start-ContinuousCli $row } else { Start-VsCode $row }; return }
     if (-not (Start-Server $row)) { return }
     $script:openPending = @{ Row = $row; T0 = Get-Date; Target = $(if ($Cli) { 'cli' } else { 'vscode' }) }
@@ -2449,10 +2466,31 @@ function Get-NodeSetup([string]$Winget) {
     return @{ How = $how; Body = $body }
 }
 
+$WingetInstall = 'winget install --exact --source winget --accept-package-agreements --accept-source-agreements --id'   # script text, run as written
+
+function Install-ContinuousCli([string]$Winget = $WingetInstall, [switch]$Update) {
+    # Install (or update) the Continuous CLI from the newest release's npm package, in a setup console.
+    # -> $true when the console was started, $false when the question was cancelled.
+    $n = Get-NodeSetup $Winget
+    $what = if ($Update) { 'Update' } else { 'Install' }
+    if (-not (Confirm-Setup "$what $($n.How)the Continuous CLI for your account? It is the npm package on the newest release of github.com/$ContinuousRepo (continuous-cli-<version>.tgz), installed with npm install -g.")) { return $false }
+    $body = $n.Body + (@(
+        '# the CLI package on the newest release'
+        "`$rel = Invoke-RestMethod -UseBasicParsing https://api.github.com/repos/$ContinuousRepo/releases/latest"
+        '$asset = @($rel.assets | Where-Object { $_.name -match ''^continuous-cli-.+\.tgz$'' }) | Select-Object -First 1'
+        'if (-not $asset) { throw "$($rel.tag_name) has no continuous-cli-*.tgz" }'
+        'Write-Host "> npm install -g $($asset.browser_download_url)"'
+        '& npm install -g $asset.browser_download_url | Out-Host'
+        'continuous --version'
+    ) -join "`r`n")
+    Start-SetupConsole 'continuous' $(if ($Update) { 'Updating the Continuous CLI' } else { 'Installing the Continuous CLI' }) $body
+    return $true
+}
+
 function Invoke-SetupAction([string]$Key, [string]$Label) {
     $root = Clean-Path $ui.SetupRootBox.Text
     $data = Clean-Path $ui.SetupDataBox.Text
-    $winget = 'winget install --exact --source winget --accept-package-agreements --accept-source-agreements --id'   # script text, run as written
+    $winget = $WingetInstall
     switch ("$Key|$Label") {
         'winget|Get App Installer' { Start-Process 'ms-windows-store://pdp/?productid=9NBLGGH4NNS1' }
         'winget|Set up winget' {
@@ -2595,20 +2633,8 @@ function Invoke-SetupAction([string]$Key, [string]$Label) {
             Use-SetupFolders
             Start-SetupConsole 'model' 'Strata: installing the recommended model' "Set-Location -LiteralPath '$($root -replace "'", "''")'`r`nWrite-Host '> START-HERE.bat --yes --no-start$($extra -replace "'", "''")'`r`n`$null | & cmd.exe /c START-HERE.bat --yes --no-start$extraPs | Out-Host"
         }
-        { $_ -in 'continuous|Install Continuous CLI', 'continuous|Update Continuous CLI' } {
-            $n = Get-NodeSetup $winget
-            if (-not (Confirm-Setup "Install $($n.How)the Continuous CLI for your account? It is the npm package on the newest release of github.com/$ContinuousRepo (continuous-cli-<version>.tgz), installed with npm install -g.")) { return }
-            $body = $n.Body + (@(
-                '# the CLI package on the newest release'
-                "`$rel = Invoke-RestMethod -UseBasicParsing https://api.github.com/repos/$ContinuousRepo/releases/latest"
-                '$asset = @($rel.assets | Where-Object { $_.name -match ''^continuous-cli-.+\.tgz$'' }) | Select-Object -First 1'
-                'if (-not $asset) { throw "$($rel.tag_name) has no continuous-cli-*.tgz" }'
-                'Write-Host "> npm install -g $($asset.browser_download_url)"'
-                '& npm install -g $asset.browser_download_url | Out-Host'
-                'continuous --version'
-            ) -join "`r`n")
-            Start-SetupConsole 'continuous' 'Installing the Continuous CLI' $body
-        }
+        'continuous|Install Continuous CLI' { [void](Install-ContinuousCli $winget) }
+        'continuous|Update Continuous CLI' { [void](Install-ContinuousCli $winget -Update) }
         'shortcut|Create shortcuts' {
             $ws = New-Object -ComObject WScript.Shell
             foreach ($path in (Get-ShortcutPaths)) {
